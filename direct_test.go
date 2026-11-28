@@ -202,7 +202,7 @@ func TestDirectLinkThroughLocalAddresses(t *testing.T) {
 		}
 	}()
 
-	// A session first, as in a call: the route is known.
+	// A session first, as in a session: the route is known.
 	_ = dialRetry(t, a, b, 9000).Close()
 
 	stop := a.StartDirect(bIP.String())

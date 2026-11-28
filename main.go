@@ -144,32 +144,45 @@ func hasConnectivityHandler() bool {
 	return h
 }
 
+// defaultConfigPath is where New keeps the node's configuration when given
+// none: config.json next to the program if there is one, otherwise ygg.json
+// in the program's folder of the user's configuration directory (on Linux
+// ~/.config/<program>/ygg.json; on macOS ~/Library/Application
+// Support/<program>/ygg.json). Not config.json there: the program may keep
+// its own configuration under that name. "" if neither can be found.
+func defaultConfigPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if cand := filepath.Join(filepath.Dir(exe), "config.json"); fileExists(cand) {
+		return cand
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSuffix(filepath.Base(exe), filepath.Ext(exe))
+	if name == "" || name == "." {
+		name = "ygg"
+	}
+	cand := filepath.Join(dir, name, "ygg.json")
+	_ = os.MkdirAll(filepath.Dir(cand), 0o755)
+	return cand
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // New initializes (or loads) configuration from cfgPath, discovers peers, starts
 // an embedded Yggdrasil core, connects to alive peers, and returns the Node.
-// If cfgPath is empty, a default location is chosen (next to the binary or
-// ~/.config/say/config.json). The caller owns the returned Node and may stop it
-// by calling Close().
+// If cfgPath is empty, a default location is chosen (defaultConfigPath). The
+// caller owns the returned Node and may stop it by calling Close().
 func New(cfgPath string) (*Node, error) {
-	// Resolve config path if caller left it empty.
 	if strings.TrimSpace(cfgPath) == "" {
-		if exe, err := os.Executable(); err == nil {
-			exeDir := filepath.Dir(exe)
-			cand := filepath.Join(exeDir, "config.json")
-			if _, err := os.Stat(cand); err == nil {
-				cfgPath = cand
-			}
-		}
-		if cfgPath == "" {
-			if home, err := os.UserHomeDir(); err == nil {
-				cand := filepath.Join(home, ".config", "say", "config.json")
-				if _, err := os.Stat(cand); err == nil {
-					cfgPath = cand
-				} else {
-					_ = os.MkdirAll(filepath.Dir(cand), 0o755)
-					cfgPath = cand
-				}
-			}
-		}
+		cfgPath = defaultConfigPath()
 	}
 	if strings.TrimSpace(cfgPath) == "" {
 		return nil, fmt.Errorf("config path could not be resolved")

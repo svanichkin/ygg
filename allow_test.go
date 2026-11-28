@@ -43,7 +43,7 @@ func TestStartDirectIsNoOpWhenNotAllowed(t *testing.T) {
 	}
 }
 
-// echoServer answers on b's port 9000 (a session first, as in a call: the
+// echoServer answers on b's port 9000 (a session first, as in a session: the
 // route is known).
 func echoServer(t *testing.T, b *Node) {
 	t.Helper()

@@ -14,8 +14,8 @@ import (
 // packets go along it (ironwood's pathTimeout). When the other node moves in
 // the tree (its links dropped and came back, through other peers or another
 // network), the old path can lead nowhere without anyone telling the
-// sender: packets are lost until the minute is up. Calls went unanswered for
-// 45 s after the far end's network came back. So a node asks for a fresh
+// sender: packets are lost until the minute is up. Connections went unanswered
+// for 45 s after the far end's network came back. So a node asks for a fresh
 // path (a lookup; at most one a second per destination) when a dial to a
 // node goes unanswered, and to every node it has a path to when its own
 // links come back.
@@ -86,8 +86,8 @@ func (n *Node) routedKeys() []ed25519.PublicKey {
 // something new to send, and it has not: the sender, without the ack,
 // repeats the very same init, which ironwood drops as a duplicate (its
 // timestamp is not newer) without answering. So neither side gets on, for
-// about a minute, until the sender's buffered session expires: a call to a
-// node that has just started was not answered. repairPaths asks once a
+// about a minute, until the sender's buffered session expires: a node that
+// had just started did not answer. repairPaths asks once a
 // second for a path to every node a session is up with and no path is
 // known to (ironwood throttles lookups to one a second per node too); there
 // are hardly ever any.

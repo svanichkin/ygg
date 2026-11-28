@@ -10,8 +10,9 @@ import (
 //
 // A direct link (direct.go) shows each side the other's public IP address;
 // over the Yggdrasil route the peer sees only our Yggdrasil address. So a
-// node makes direct links only with the nodes it allows (AllowDirect), for a
-// while: a call. Any other node's request is refused, StartDirect to it does
+// node makes direct links only with the nodes it allows (AllowDirect), for as
+// long as it means to talk with them. Any other node's request is refused,
+// StartDirect to it does
 // nothing, and when the last allowance of a node is undone, the links with
 // it are closed. Direct links must be on as well (SetDirect).
 //

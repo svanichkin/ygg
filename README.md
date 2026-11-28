@@ -53,12 +53,17 @@ func main() {
 
 ## Configuration
 
-When `New()` is called, the library automatically searches for `config.json` in:
+`New(path)` keeps the node's configuration (its key, and so its address, and
+its peers) in the file at `path`. An application normally passes its own; the
+file may hold the application's settings too, the library keeps fields it
+does not know. With `New("")`:
 
-1. The same directory as the binary
-2. `$HOME/.config/say/config.json`
+1. `config.json` next to the binary, if there is one;
+2. otherwise `ygg.json` in the program's folder of the user's configuration
+   directory (Linux: `~/.config/<program>/ygg.json`, macOS:
+   `~/Library/Application Support/<program>/ygg.json`).
 
-If none is found, a new configuration is generated.
+If the file does not exist, a new configuration (a new key) is generated.
 
 | Field | Meaning |
 |-------|---------|
@@ -101,7 +106,7 @@ forged answer comes from nearby, such fake peers would look the fastest.
 5. **Quiet first.** Changing the peers moves the node in the tree, and the
    routes of the node's own traffic break for a second or two. So the prune
    and the re-check wait until the node has carried none of its own traffic
-   (through its netstack) for 15 s: a call is not cut by them. A failover is
+   (through its netstack) for 15 s: a connection going on is not cut by them. A failover is
    not held back: with no peer up there is no route anyway.
 
 ## LAN Discovery
@@ -154,12 +159,12 @@ away.
 
 ```go
 node, err := ygg.New("")
-// ... a call with the peer: both sides turn direct links on and allow
+// ... a session with the peer: both sides turn direct links on and allow
 // each other before the initiator starts.
 ygg.SetDirect(true)
 undo := ygg.AllowDirect(peerIPv6)
 stop := ygg.StartDirect(peerIPv6) // returns at once, works in the background
-// ... the call ends:
+// ... the session ends:
 stop()
 undo()               // the last allowance closes the links with the peer
 ygg.SetDirect(false) // closes every direct link
