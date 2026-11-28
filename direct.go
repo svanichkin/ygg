@@ -58,9 +58,12 @@ import (
 //
 // It is off by default (SetDirect): a direct link shows each side the other's
 // public IP address, which Yggdrasil otherwise hides, and asks STUN servers
-// for one's own. Both nodes must have it on. Where the NATs do not let it
-// through (both map every destination to a different port, say), the
-// session stays on its Yggdrasil route.
+// for one's own. Both nodes must have it on, and each must allow the other
+// (AllowDirect, allow.go). It can be turned on and off while the node runs:
+// the direct service runs always and refuses requests while it is off, and
+// off closes every direct link. Where the NATs do not let it through (both
+// map every destination to a different port, say), the session stays on its
+// Yggdrasil route.
 
 const (
 	// directPort is the Yggdrasil TCP port of the direct service.
@@ -106,6 +109,10 @@ var directLinkWait = 10 * time.Second
 
 var directEnabled bool
 
+// directRefused is the service's answer to a node it does not make a link
+// with: direct links off, or the node not allowed (AllowDirect).
+const directRefused = "refused"
+
 // directLinks holds the URIs (as PeerInfo shows them) of the Yggdrasil links
 // that run over direct links. The peer manager leaves them alone, as it does
 // LAN links: they are never ranked, saved or removed, and do not count as
@@ -122,19 +129,54 @@ func isUnmanaged(uri string) bool {
 	return isLANPeer(uri) || isDirectLink(uri)
 }
 
-// SetDirect turns direct links on or off for nodes started by New after the
-// call: with it on, the node answers StartDirect from other nodes, and
-// StartDirect works. See the comment at the top of direct.go.
+// SetDirect turns direct links on or off: for nodes started by New after
+// the call, and for the running default node at once (Node.SetDirect). With
+// it on, the node answers StartDirect from the nodes it allows (AllowDirect),
+// and StartDirect to them works. See the comment at the top of direct.go.
 func SetDirect(enabled bool) {
 	stateMu.Lock()
 	directEnabled = enabled
 	stateMu.Unlock()
+	if node := getDefaultNode(); node != nil {
+		node.SetDirect(enabled)
+	}
 }
 
 func directSetting() bool {
 	stateMu.RLock()
 	defer stateMu.RUnlock()
 	return directEnabled
+}
+
+// SetDirect turns direct links on this running node on or off. Off closes
+// every direct link at once, ours and the ones other nodes made; on only
+// lets them be made again (StartDirect, the requests of allowed nodes).
+func (n *Node) SetDirect(enabled bool) {
+	if enabled {
+		n.directMode.Store(directModeOn)
+		return
+	}
+	n.directMode.Store(directModeOff)
+	n.stopDirectWith("")
+}
+
+// The node's own direct setting (Node.SetDirect); unset, it follows the
+// package-level one (SetDirect).
+const (
+	directModeUnset int32 = iota
+	directModeOn
+	directModeOff
+)
+
+// directOn reports whether direct links are on for this node.
+func (n *Node) directOn() bool {
+	switch n.directMode.Load() {
+	case directModeOn:
+		return true
+	case directModeOff:
+		return false
+	}
+	return directSetting()
 }
 
 func directLogf(format string, a ...any) {
@@ -160,7 +202,7 @@ type directService struct {
 	mu      sync.Mutex
 	yggLink *ycore.Listener // local Yggdrasil listener the streams join
 	closed  bool
-	conns   map[*quic.Conn]struct{}
+	conns   map[*quic.Conn]string // → the peer's Yggdrasil address
 }
 
 // startDirectService starts the service on a node whose netstack is up.
@@ -169,7 +211,7 @@ func (n *Node) startDirectService() error {
 	if err != nil {
 		return err
 	}
-	s := &directService{node: n, ln: ln, conns: map[*quic.Conn]struct{}{}}
+	s := &directService{node: n, ln: ln, conns: map[*quic.Conn]string{}}
 	n.mu.Lock()
 	n.direct = s
 	n.mu.Unlock()
@@ -247,6 +289,11 @@ func (s *directService) serve(c net.Conn) {
 		reply(directHello{Err: err.Error()})
 		return
 	}
+	peer := net.IP(address.AddrForKey(key)[:]).String()
+	if !s.node.directOn() || !isAllowed(peer) {
+		reply(directHello{Err: directRefused})
+		return
+	}
 	token, err := hex.DecodeString(hello.Token)
 	if err != nil || len(token) != directTokenLen {
 		reply(directHello{Err: "bad token"})
@@ -276,7 +323,6 @@ func (s *directService) serve(c net.Conn) {
 	}
 	reply(directHello{Cands: cands})
 	go directPinger(c, r) // the initiator measures the Yggdrasil route
-	peer := net.IP(address.AddrForKey(key)[:]).String()
 	directLogf("request from %s: %d candidates, ours %v", peer, len(peerCands), cands)
 
 	// The initiator dials all our candidates at once, and several may come
@@ -296,7 +342,7 @@ func (s *directService) serve(c net.Conn) {
 		}
 		stopPunch() // the NAT is open
 		accepted++
-		if !s.track(qc) {
+		if !s.track(qc, peer) {
 			_ = qc.CloseWithError(0, "closed")
 			continue
 		}
@@ -337,14 +383,33 @@ func (s *directService) serveConn(qc *quic.Conn, token []byte, yggAddr, peer str
 	}
 }
 
-func (s *directService) track(qc *quic.Conn) bool {
+func (s *directService) track(qc *quic.Conn, peer string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	// Asked again: the NAT punching takes seconds after the request was
+	// let through, and SetDirect(false) or the last undo of AllowDirect
+	// meanwhile found nothing to close.
+	if s.closed || !s.node.directOn() || !isAllowed(peer) {
 		return false
 	}
-	s.conns[qc] = struct{}{}
+	s.conns[qc] = peer
 	return true
+}
+
+// closeWith closes the connections of peer's direct links ("" for every
+// peer's).
+func (s *directService) closeWith(peer string) {
+	s.mu.Lock()
+	var cs []*quic.Conn
+	for qc, p := range s.conns {
+		if peer == "" || p == peer {
+			cs = append(cs, qc)
+		}
+	}
+	s.mu.Unlock()
+	for _, qc := range cs {
+		_ = qc.CloseWithError(0, "closed")
+	}
 }
 
 func (s *directService) untrack(qc *quic.Conn) {
@@ -404,11 +469,23 @@ func StartDirect(peerIPv6 string) (stop func()) {
 // StartDirect is the package-level StartDirect for this node.
 func (n *Node) StartDirect(peerIPv6 string) (stop func()) {
 	ip := net.ParseIP(trimBrackets(peerIPv6))
-	if ip == nil || !in0200(ip) || !directSetting() {
+	if ip == nil || !in0200(ip) || !n.directOn() || !isAllowed(ip.String()) {
 		return func() {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	go n.keepDirect(ctx, ip)
+	peer := ip.String()
+	addDirectRun(peer, &cancel)
+	if !n.directOn() || !isAllowed(peer) {
+		// Taken back between the check above and the registration, which
+		// a stop looks for: no run.
+		removeDirectRun(peer, &cancel)
+		cancel()
+		return func() {}
+	}
+	go func() {
+		defer removeDirectRun(peer, &cancel)
+		n.keepDirect(ctx, ip)
+	}()
 	return cancel
 }
 
@@ -432,7 +509,7 @@ func (n *Node) keepDirect(ctx context.Context, ip net.IP) {
 		switch {
 		case ctx.Err() != nil:
 			return
-		case errors.Is(err, errDirectNotNeeded), errors.Is(err, errDirectOff), errors.Is(err, errDirectAllWorse):
+		case errors.Is(err, errDirectNotNeeded), errors.Is(err, errDirectOff), errors.Is(err, errDirectRefused), errors.Is(err, errDirectAllWorse):
 			directLogf("%s: %v", peer, err)
 			return
 		case errors.Is(err, errDirectDegraded):
@@ -463,6 +540,7 @@ func (n *Node) keepDirect(ctx context.Context, ip net.IP) {
 var (
 	errDirectNotNeeded = errors.New("already a direct peer, nothing to do")
 	errDirectOff       = errors.New("the peer has direct links off")
+	errDirectRefused   = errors.New("refused: the peer has direct links off or does not allow us")
 	errDirectDegraded  = errors.New("the direct link is worse than the Yggdrasil route")
 	errDirectAllWorse  = errors.New("every candidate made a link worse than the Yggdrasil route; staying on it")
 )
@@ -515,6 +593,9 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 	routeRTT := make(chan time.Duration, 1)
 	go func() { routeRTT <- directPing(c, r) }()
 	defer c.Close()
+	if reply.Err == directRefused {
+		return false, via, errDirectRefused // final: no retries
+	}
 	if reply.Err != "" {
 		return false, via, fmt.Errorf("refused: %s", reply.Err)
 	}

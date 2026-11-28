@@ -135,7 +135,7 @@ func TestLANDiscoveryLoopback(t *testing.T) {
 			}
 			t.Fatalf("startLAN: %v", err)
 		}
-		t.Cleanup(func() { _ = mc.Stop(); c.Stop() })
+		t.Cleanup(func() { mc.Stop(); c.Stop() })
 		return c
 	}
 	peered := func(a, b *ycore.Core, d time.Duration) bool {

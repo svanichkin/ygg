@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"crypto/ed25519"
@@ -22,7 +23,6 @@ import (
 	ycfg "github.com/yggdrasil-network/yggdrasil-go/src/config"
 	ycore "github.com/yggdrasil-network/yggdrasil-go/src/core"
 	ipv6rwc "github.com/yggdrasil-network/yggdrasil-go/src/ipv6rwc"
-	ymc "github.com/yggdrasil-network/yggdrasil-go/src/multicast"
 
 	// gVisor netstack dependencies
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -210,6 +210,7 @@ func New(cfgPath string) (*Node, error) {
 			return nil, fmt.Errorf("start lan discovery: %w", err)
 		default:
 			node.lan = mc
+			node.lanPass = password
 			logV("lan: discovery on (password set: %t)", password != "")
 		}
 	}
@@ -236,12 +237,13 @@ func New(cfgPath string) (*Node, error) {
 		return nil, fmt.Errorf("start netstack: %w", err)
 	}
 
-	if directSetting() {
-		if err := node.startDirectService(); err != nil {
-			logV("direct: service off: %v", err)
-		} else {
-			logV("direct: on")
-		}
+	// The direct-link service runs always: it refuses the requests while
+	// direct links are off (SetDirect) or the node is not allowed
+	// (AllowDirect), so both can change while the node runs.
+	if err := node.startDirectService(); err != nil {
+		logV("direct: service off: %v", err)
+	} else {
+		logV("direct: service up (direct links on: %t)", node.directOn())
 	}
 
 	addr := node.Core.Address()
@@ -676,8 +678,11 @@ type Node struct {
 
 	peerCancel context.CancelFunc // stops the background peer manager
 	peers      peerSet            // full URIs of peers added to Core
-	lan        *ymc.Multicast     // LAN discovery, nil when off
+	lan        *lanDiscovery      // LAN discovery, nil when off
+	lanPass    string             // the password lan runs with
+	lanMu      sync.Mutex         // serializes SetLAN
 	direct     *directService     // answers direct-link requests, nil when off
+	directMode atomic.Int32       // Node.SetDirect: directModeUnset/On/Off
 }
 
 // Netstack wraps an in-process gVisor TCP/IP stack bridged to the Yggdrasil core via ipv6rwc.
@@ -1112,6 +1117,7 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 			pb.DecRef()
 		}
 	}()
+	go n.repairPaths(ns.stopCh)
 	logV("[netstack] up: addr=%s mtu=%d", ya.String(), mtu)
 	return ns, nil
 }
@@ -1207,7 +1213,7 @@ func (n *Node) Close() error {
 		_ = netstack.Close()
 	}
 	if lan != nil {
-		_ = lan.Stop()
+		lan.Stop()
 	}
 	if core != nil {
 		core.Stop()

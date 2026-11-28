@@ -108,11 +108,16 @@ forged answer comes from nearby, such fake peers would look the fastest.
 
 Nodes in one local network (one Wi-Fi or Ethernet segment) can find each other
 by link-local IPv6 multicast beacons and peer directly — no internet and no
-public peers needed. This is the standard Yggdrasil multicast discovery.
+public peers needed. The beacons and links are those of the standard
+Yggdrasil multicast discovery, so the node peers with plain Yggdrasil nodes
+too.
 
 ```go
 ygg.SetLAN(true, "my-secret") // before New(); overrides lan / lan_password in config.json
 node, err := ygg.New("")
+
+// Later, while the node runs:
+err = ygg.SetLAN(false, "") // off: every LAN link closes at once
 ```
 
 - **Password.** With a password, only nodes with the same password peer with
@@ -122,6 +127,14 @@ node, err := ygg.New("")
 - **Offline start.** With LAN discovery on, `New()` returns even when no
   internet peer comes up (offline: after ~5–10 s of trying), so nodes in a
   network without internet still find each other.
+- **On the fly.** `SetLAN` (or `(*Node).SetLAN`) also applies to the running
+  node; nothing is saved to the config. Off, or another password, closes
+  every LAN link at once, the ones the neighbours dialed too: the sockets of
+  LAN links are the library's own (a listener on each interface's link-local
+  address joined to the core, and a local SOCKS5 proxy the core dials
+  neighbours through), not the core's, which could not close the links
+  neighbours made. Nothing else changes: the same core, the other links and
+  the traffic over them go on.
 - **Peer selection** does not touch LAN links: they are never ranked, saved to
   the config or removed, and do not count towards the health of the internet
   connection. `Connected()` does count them.
@@ -140,12 +153,26 @@ NATs; routing then prefers it by itself, since the destination is one hop
 away.
 
 ```go
-ygg.SetDirect(true) // before New(); both nodes need it
 node, err := ygg.New("")
-// ... once a session with the peer is going:
+// ... a call with the peer: both sides turn direct links on and allow
+// each other before the initiator starts.
+ygg.SetDirect(true)
+undo := ygg.AllowDirect(peerIPv6)
 stop := ygg.StartDirect(peerIPv6) // returns at once, works in the background
-defer stop()                      // the link lasts until stop
+// ... the call ends:
+stop()
+undo()               // the last allowance closes the links with the peer
+ygg.SetDirect(false) // closes every direct link
 ```
+
+- **Allowed nodes only.** A node makes direct links only with the nodes it
+  allows (`AllowDirect`, until its `undo`; several may hold the same node).
+  Any other node's request is refused, and `StartDirect` to it does nothing.
+  When the last allowance of a node is undone, the links with it close.
+- **On the fly.** `SetDirect` (or `(*Node).SetDirect`) applies to the running
+  node: off closes every direct link at once, ours and those other nodes
+  made; on lets them be made again (it starts nothing by itself). The
+  service answering other nodes runs always and refuses while off.
 
 - **How.** Each side opens a UDP socket and learns its public address from
   STUN servers. The two exchange their candidates (public and local addresses
@@ -170,7 +197,7 @@ defer stop()                      // the link lasts until stop
 - **When it fails.** If both NATs map every destination to a different port,
   or a firewall blocks UDP, no candidate connects and the session stays on its
   Yggdrasil route. A failed attempt is repeated twice, 30 s apart; a peer that
-  has direct links off or is already a peer is not asked again. A link that
+  has direct links off, refuses us or is already a peer is not asked again. A link that
   breaks is set up again.
 - **Peer selection** does not touch direct links, as with LAN links.
 - **Logs.** Progress is logged with the `[ygg/direct]` prefix.
@@ -210,8 +237,11 @@ Benchmarks: `go test -run x -bench Netstack`.
 | `New(cfgPath string)` | Initializes and starts a Yggdrasil node, returning `*Node`. |
 | `(*Node).Close()` | Gracefully stops the running node. |
 | `SetVerbose(v bool)` | Enables verbose logging. |
-| `SetLAN(enabled bool, password string)` | Turns LAN discovery on/off and sets its password (overrides the config). |
-| `SetDirect(enabled bool)` | Turns direct links on/off (default off): answering other nodes and `StartDirect`. |
+| `SetLAN(enabled bool, password string) error` | Turns LAN discovery on/off and sets its password (overrides the config), for new nodes and the running default node. |
+| `(*Node).SetLAN(enabled bool, password string) error` | The same for one running node; off closes every LAN link. |
+| `SetDirect(enabled bool)` | Turns direct links on/off (default off), for new nodes and the running default node. |
+| `(*Node).SetDirect(enabled bool)` | The same for one running node; off closes every direct link. |
+| `AllowDirect(peerIPv6 string) (undo func())` | Lets that node have a direct link with us until `undo` (also `(*Node).AllowDirect`); others are refused. |
 | `StartDirect(peerIPv6 string) (stop func())` | Sets up a direct link to the peer and keeps it until `stop`. |
 | `SetMaxPeers(n int)` | How many best peers to keep (default 8, `n <= 0` keeps every reachable one). |
 | `StartAndConnect(cfg, peers, logger)` | Low-level: starts a core and returns once the first peer is up (no background selection). |

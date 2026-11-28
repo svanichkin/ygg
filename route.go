@@ -3,6 +3,7 @@ package ygg
 import (
 	"crypto/ed25519"
 	"net"
+	"time"
 
 	"github.com/yggdrasil-network/yggdrasil-go/src/address"
 )
@@ -75,4 +76,44 @@ func (n *Node) routedKeys() []ed25519.PublicKey {
 		add(s.Key)
 	}
 	return keys
+}
+
+// Paths back to the nodes that open a session with us.
+//
+// A node that gets a session init answers with an ack, and to send it looks
+// up a path to the sender. If that lookup is lost (the tree still forming
+// after a start, a busy machine), the node tries again only when it has
+// something new to send, and it has not: the sender, without the ack,
+// repeats the very same init, which ironwood drops as a duplicate (its
+// timestamp is not newer) without answering. So neither side gets on, for
+// about a minute, until the sender's buffered session expires: a call to a
+// node that has just started was not answered. repairPaths asks once a
+// second for a path to every node a session is up with and no path is
+// known to (ironwood throttles lookups to one a second per node too); there
+// are hardly ever any.
+const repairEvery = time.Second
+
+func (n *Node) repairPaths(stop <-chan struct{}) {
+	t := time.NewTicker(repairEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		core := n.core()
+		if core == nil {
+			return
+		}
+		known := map[string]bool{}
+		for _, p := range core.GetPaths() {
+			known[string(p.Key)] = true
+		}
+		for _, s := range core.GetSessions() {
+			if !known[string(s.Key)] {
+				core.PacketConn.PacketConn.SendLookup(s.Key)
+			}
+		}
+	}
 }

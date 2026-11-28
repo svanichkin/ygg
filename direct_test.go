@@ -117,6 +117,16 @@ func TestCheckDirectKey(t *testing.T) {
 // the relay, both with a netstack and the direct service.
 func directChain(t *testing.T) (a, b *Node) {
 	t.Helper()
+	a, b = directChainBare(t)
+	undoA := a.AllowDirect(b.Core.Address().String())
+	undoB := b.AllowDirect(a.Core.Address().String())
+	t.Cleanup(func() { undoA(); undoB() })
+	return a, b
+}
+
+// directChainBare is directChain without the nodes allowing each other.
+func directChainBare(t *testing.T) (a, b *Node) {
+	t.Helper()
 	mk := func() *Node {
 		cfg := ycfg.GenerateConfig()
 		core, err := startCore(cfg, quietLogger{})
