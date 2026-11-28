@@ -212,6 +212,10 @@ stack (`ListenTCP`, `DialTCP`, `ListenUDP`, `DialUDP`), no OS TUN device.
   ~25 MB/s with the old 1280 MTU, 200+ MB/s now; a small request/response
   round trip: ~0.15 ms. Nodes before v0.5.6 used MTU 1280 and are not
   compatible for UDP datagrams over ~1230 bytes.
+- **Loss recovery** is the classic SACK recovery (RFC 6675), not gVisor's
+  default RACK: after an outage of a few seconds (a path change, a phone
+  switching networks) a stream catches up within about a second instead of
+  tens of seconds.
 - **TCP keepalive** is on for dialed and accepted connections: an idle
   connection to a node that vanished (no FIN/RST, e.g. a phone that lost the
   network) is closed after ~60 s (30 s idle + 3 probes 10 s apart) instead of

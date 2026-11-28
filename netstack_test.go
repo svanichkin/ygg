@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,5 +298,68 @@ func TestNetstackListenerCloseUnblocksAccept(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Accept still blocked after Close")
+	}
+}
+
+// After an outage of a few seconds (a path that changed, a phone switching
+// networks) a TCP stream catches up within about a second, not one segment
+// per retransmission timeout (gVisor's RACK: 9 s and more).
+func TestNetstackRecoversFromOutage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts real Yggdrasil cores")
+	}
+	server, client := netstackPair(t)
+	ln, err := server.ListenTCP(7010)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			_, _ = io.Copy(c, c)
+		}
+	}()
+	c := dialRetry(t, client, server, 7010)
+	defer c.Close()
+	var written, read atomic.Int64
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			k, err := c.Read(buf)
+			read.Add(int64(k))
+			if err != nil {
+				return
+			}
+		}
+	}()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		b := make([]byte, 1024)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			if _, err := c.Write(b); err != nil {
+				return
+			}
+			written.Add(int64(len(b)))
+		}
+	}()
+	for _, outage := range []time.Duration{time.Second, 3 * time.Second} {
+		time.Sleep(time.Second)
+		txBlackhole.Store(true)
+		time.Sleep(outage)
+		txBlackhole.Store(false)
+		t0 := time.Now()
+		target := written.Load()
+		caughtUp := waitFor(context.Background(), 5*time.Second, func() bool { return read.Load() >= target })
+		t.Logf("after a %s outage: caught up in %s", outage, time.Since(t0).Truncate(time.Millisecond))
+		if !caughtUp {
+			t.Fatalf("not caught up 5 s after a %s outage", outage)
+		}
 	}
 }

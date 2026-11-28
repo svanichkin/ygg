@@ -1006,6 +1006,17 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 	_ = st.SetOption(tcpip.SendBufferSizeOption{Min: 4 << 10, Default: 512 << 10, Max: 4 << 20})
 	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 256 << 10, Max: 4 << 20})
 	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 256 << 10, Max: 4 << 20})
+	// Loss recovery without RACK (gVisor's default). After an outage longer
+	// than a few retransmission timeouts (a path that changed, a phone
+	// switching networks), RACK repaired the holes about one per timeout: a
+	// 1 s outage took 9 s to catch up on localhost, a 3 s one over 40 s at a
+	// 100 ms round trip, in every RACK variant. The classic SACK recovery
+	// (RFC 6675) catches up within about a second. What it costs: a short
+	// loss waits for the retransmission timeout instead of RACK's tail loss
+	// probe (about 1 s instead of 0.3 s after a 300 ms outage at 100 ms);
+	// throughput under random loss was the same or better at that round trip.
+	noRACK := tcpip.TCPRecovery(0)
+	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &noRACK)
 	nicID := tcpip.NICID(1)
 	if err := st.CreateNIC(nicID, ep); err != nil {
 		return nil, fmt.Errorf("create NIC: %v", err)
@@ -1074,6 +1085,9 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 			}
 			pkt.DecRef()
 			if len(buf) == 0 {
+				continue
+			}
+			if txBlackhole.Load() { // tests: an outage
 				continue
 			}
 			// A packet is written whole or not at all. On error drop it, as
@@ -1479,3 +1493,6 @@ func in0200(ip net.IP) bool {
 	// Accept 0x20xx (0010 0000) and 0x30xx (0011 0000) as commonly used by Yggdrasil.
 	return b[0]&0xFE == 0x02
 }
+
+// txBlackhole drops the packets the netstacks send (tests: an outage).
+var txBlackhole atomic.Bool
