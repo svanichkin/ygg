@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	iwt "github.com/Arceliar/ironwood/types"
 	"github.com/yggdrasil-network/yggdrasil-go/src/address"
 )
 
@@ -78,20 +79,34 @@ func (n *Node) routedKeys() []ed25519.PublicKey {
 	return keys
 }
 
-// Paths back to the nodes that open a session with us.
+// Repairs for sessions and paths.
 //
-// A node that gets a session init answers with an ack, and to send it looks
-// up a path to the sender. If that lookup is lost (the tree still forming
-// after a start, a busy machine), the node tries again only when it has
-// something new to send, and it has not: the sender, without the ack,
-// repeats the very same init, which ironwood drops as a duplicate (its
-// timestamp is not newer) without answering. So neither side gets on, for
-// about a minute, until the sender's buffered session expires: a node that
-// had just started did not answer. repairPaths asks once a
-// second for a path to every node a session is up with and no path is
-// known to (ironwood throttles lookups to one a second per node too); there
-// are hardly ever any.
-const repairEvery = time.Second
+// Two ways a session with a node that just started can stall, both fixed
+// here once a second.
+//
+// A session we have with a node, but no path to it: the node that opened the
+// session answers with an ack and, to send it, looks up a path to us. If
+// that lookup is lost (the tree still forming after a start, a busy machine),
+// it tries again only when it has something new to send, and it has not. So
+// repairPaths asks for a path to every node a session is up with and no path
+// is known to (ironwood throttles lookups to one a second per node too);
+// there are hardly ever any.
+//
+// A session with a path but nothing received on it: our ack was lost, so the
+// far side never got its session up. It keeps repeating the same init, and
+// we drop that as a duplicate (its timestamp is not newer than the one we
+// have), and the far side's buffer lives a minute, so neither side gets on
+// until it expires. repairPaths asks for a fresh path and sends one byte
+// (dropped by the IPv6 filter on the other end). The far side has no session,
+// so it answers the byte with a new init, newer by timestamp, which we accept
+// and ack. The window ends at 30 s: a session that only ever sends is kept
+// alive by our own sends (ironwood resets its timer on each), so without the
+// bound it would never expire.
+const (
+	repairEvery     = time.Second
+	repairNoRxFor   = 30 * time.Second
+	repairNoRxAfter = time.Second
+)
 
 func (n *Node) repairPaths(stop <-chan struct{}) {
 	t := time.NewTicker(repairEvery)
@@ -113,6 +128,10 @@ func (n *Node) repairPaths(stop <-chan struct{}) {
 		for _, s := range core.GetSessions() {
 			if !known[string(s.Key)] {
 				core.PacketConn.PacketConn.SendLookup(s.Key)
+			}
+			if s.RXBytes == 0 && s.Uptime >= repairNoRxAfter && s.Uptime < repairNoRxFor {
+				core.PacketConn.PacketConn.SendLookup(s.Key)
+				_, _ = core.WriteTo([]byte{0}, iwt.Addr(s.Key))
 			}
 		}
 	}
