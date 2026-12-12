@@ -67,7 +67,7 @@ If the file does not exist, a new configuration (a new key) is generated.
 
 | Field | Meaning |
 |-------|---------|
-| `seed` | Private key seed (base64url). Generated on first run. |
+| `seed` | Private key seed: base64url or hex, 32 bytes (or a full 64-byte key). Generated on first run. |
 | `peers` | Peer list. A new config starts with a built-in list; after the first check it holds the best verified peers, ordered by RTT: the selected ones first, then backups (at most 16 in all). |
 | `peers_checked_at` | When all candidates were last re-checked. |
 | `lan` | `true` turns on peer discovery in the local network (off by default). |
@@ -230,7 +230,7 @@ Benchmarks: `go test -run x -bench Netstack`.
 
 ## Environment and Dependencies
 
-- **Language:** Go 1.27.3+
+- **Language:** Go 1.27.4+
 - **Dependencies:**
   - `github.com/yggdrasil-network/yggdrasil-go` v0.5.15
   - `gvisor.dev/gvisor` (in-process TCP/IP netstack, `go` branch)
@@ -238,6 +238,14 @@ Benchmarks: `go test -run x -bench Netstack`.
 > **Note on gVisor:** always update it with `go get gvisor.dev/gvisor@go`.
 > A plain `go get -u ./...` pulls the `master` branch, which does not build
 > with the Go toolchain (it requires Bazel-generated files).
+
+> **Note on forks:** go.mod replaces `github.com/Arceliar/ironwood` with
+> `github.com/svanichkin/ironwood` (fixes data races in the debug calls) and
+> `golang.org/x/crypto` with `github.com/svanichkin/crypto` (Salsa20 and
+> Poly1305 in assembly for arm64, armv7 and riscv64: packet encryption about
+> twice as fast on arm64). `replace` applies only when this module is built
+> itself: an app that imports ygg gets the upstream versions unless its own
+> go.mod has the same two lines.
 
 ## API Overview
 

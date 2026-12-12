@@ -118,7 +118,7 @@ func (n *Node) SetLAN(enabled bool, password string) error {
 	if !enabled {
 		return nil
 	}
-	d, err := startLAN(core, n.Config, password, quietLogger{})
+	d, err := lanStart(core, n.Config, password, quietLogger{})
 	if err != nil {
 		return err
 	}
@@ -251,15 +251,14 @@ func startLAN(core *ycore.Core, cfg *ycfg.NodeConfig, password string, logger yc
 		return d, nil // nothing to do: as the multicast module
 	}
 
-	lc := net.ListenConfig{Control: lanReuse}
-	pc, err := lc.ListenPacket(d.ctx, "udp6", fmt.Sprintf("[::]:%d", lanGroup.Port))
+	pc, err := lanListenPacket(d.ctx, fmt.Sprintf("[::]:%d", lanGroup.Port))
 	if err != nil {
 		d.cancel()
 		return nil, &lanUnavailableError{err}
 	}
 	d.sock = ipv6.NewPacketConn(pc)
 	_ = d.sock.SetControlMessage(ipv6.FlagDst, true) // not on Windows: checked below if given
-	socks, err := net.Listen("tcp", "127.0.0.1:0")
+	socks, err := listenLoopback()
 	if err != nil {
 		_ = pc.Close()
 		d.cancel()
@@ -274,13 +273,22 @@ func startLAN(core *ycore.Core, cfg *ycfg.NodeConfig, password string, logger yc
 	return d, nil
 }
 
+// Seams for tests: the sockets of startLAN and the interface list.
+var (
+	lanListenPacket = func(ctx context.Context, addr string) (net.PacketConn, error) {
+		lc := net.ListenConfig{Control: lanReuse}
+		return lc.ListenPacket(ctx, "udp6", addr)
+	}
+	lanInterfaces     = anet.Interfaces
+	lanInterfaceAddrs = anet.InterfaceAddrsByInterface
+)
+
 // lanHash is what a beacon carries to show the password: the key hashed
 // with it (blake2b-512, the password as the hash key).
 func lanHash(password string, key ed25519.PublicKey) []byte {
-	h, err := blake2b.New512([]byte(password))
-	if err != nil {
-		return nil // too long: refused earlier
-	}
+	// Fails only for a password over 64 bytes, refused earlier
+	// (maxLANPassword).
+	h, _ := blake2b.New512([]byte(password))
 	h.Write(key)
 	return h.Sum(nil)
 }
@@ -374,7 +382,7 @@ func (d *lanDiscovery) updateInterfaces() {
 	found := map[string]*lanIface{}
 	ifaces := map[string]net.Interface{}
 	// anet: net.Interfaces fails on newer Android.
-	all, err := anet.Interfaces()
+	all, err := lanInterfaces()
 	if err != nil {
 		return // e.g. too many open files: try again next time
 	}
@@ -394,7 +402,7 @@ func (d *lanDiscovery) updateInterfaces() {
 		if cfg == nil {
 			continue
 		}
-		addrs, err := anet.InterfaceAddrsByInterface(&iface)
+		addrs, err := lanInterfaceAddrs(&iface)
 		if err != nil {
 			continue
 		}
@@ -540,18 +548,12 @@ func (d *lanDiscovery) readBeacons() {
 		if !ok || key.Equal(d.core.PublicKey()) {
 			continue
 		}
-		src, ok := from.(*net.UDPAddr)
-		if !ok {
-			continue
-		}
+		src := from.(*net.UDPAddr) // a UDP socket
 		d.mu.Lock()
 		i := d.ifaces[src.Zone]
 		d.mu.Unlock()
-		if i == nil || !i.cfg.listen || !bytes.Equal(hash, lanHash(d.password, key)) {
-			continue
-		}
-		ip, ok := netip.AddrFromSlice(src.IP)
-		if !ok || !ip.Is6() || !ip.IsLinkLocalUnicast() {
+		ip, _ := netip.AddrFromSlice(src.IP) // 16 bytes
+		if i == nil || !i.cfg.listen || !ip.IsLinkLocalUnicast() || !bytes.Equal(hash, lanHash(d.password, key)) {
 			continue
 		}
 		d.call(netip.AddrPortFrom(ip.WithZone(src.Zone), port), key, i.cfg.priority)
@@ -598,27 +600,30 @@ func (d *lanDiscovery) accept(ln net.Listener, priority uint8) {
 }
 
 func (d *lanDiscovery) join(c net.Conn, priority uint8) {
-	addr, err := d.coreListener(priority)
-	if err != nil {
-		_ = c.Close()
-		return
-	}
-	lc, err := net.DialTimeout("tcp", addr, lanDialWait)
-	if err != nil {
-		_ = c.Close()
-		return
-	}
 	if !d.track(c) {
 		_ = c.Close()
-		_ = lc.Close()
 		return
 	}
 	defer d.untrack(c)
+	lc, err := d.dialCore(priority)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
 	// The core names the link after its remote end: this socket.
 	uri := "tls://" + lc.LocalAddr().String()
 	lanURIs.Store(uri, struct{}{})
 	defer lanURIs.Delete(uri)
 	lanPipe(c, lc)
+}
+
+// dialCore connects to the core's local listener for this priority.
+func (d *lanDiscovery) dialCore(priority uint8) (net.Conn, error) {
+	addr, err := d.coreListener(priority)
+	if err != nil {
+		return nil, err
+	}
+	return net.DialTimeout("tcp", addr, lanDialWait)
 }
 
 // coreListener returns the address of the core's local TLS listener for
@@ -638,7 +643,7 @@ func (d *lanDiscovery) coreListener(priority uint8) (string, error) {
 	if d.password != "" {
 		q.Set("password", d.password)
 	}
-	l, err := d.core.ListenLocal(&url.URL{Scheme: "tls", Host: "127.0.0.1:0", RawQuery: q.Encode()}, "")
+	l, err := listenLocal(d.core, &url.URL{Scheme: "tls", Host: "127.0.0.1:0", RawQuery: q.Encode()})
 	if err != nil {
 		return "", err
 	}

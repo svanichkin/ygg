@@ -24,6 +24,8 @@ type fakeCore struct {
 	rtt   map[string]time.Duration // link key -> RTT
 	fail  map[string]bool
 	links map[string]bool // configured link keys
+	// addErr, when set, may refuse AddPeer for a link key.
+	addErr func(key string) error
 }
 
 func newFakeCore(rtt map[string]time.Duration, fail ...string) *fakeCore {
@@ -38,6 +40,11 @@ func (f *fakeCore) AddPeer(u *url.URL, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	k := linkKey(u.String())
+	if f.addErr != nil {
+		if err := f.addErr(k); err != nil {
+			return err
+		}
+	}
 	if f.links[k] {
 		return ycore.ErrLinkAlreadyConfigured
 	}

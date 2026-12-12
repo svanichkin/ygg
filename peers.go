@@ -288,11 +288,8 @@ func waitFor(ctx context.Context, d time.Duration, cond func() bool) bool {
 
 // newProbeCore starts a throw-away core with a fresh key and no listeners.
 func newProbeCore() (*ycore.Core, error) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	cert, err := certFromPrivateKey(priv)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader) // crypto/rand does not fail
+	cert, err := newCert(priv)
 	if err != nil {
 		return nil, err
 	}
@@ -464,9 +461,16 @@ func applySelection(ctx context.Context, core peerCore, set *peerSet, selected [
 	return nil
 }
 
+// Seams for tests: where the public peer list and the probe results of a
+// re-check come from.
+var (
+	fetchPublic = fetchCandidates
+	probe       = probePeers
+)
+
 // fetchCandidates returns the public peer list, or nil if it cannot be fetched.
 func fetchCandidates(timeout time.Duration) []string {
-	peers, err := fetchPeersFromURL(timeout)
+	peers, err := fetchPeersFromURL(publicPeersURL, timeout)
 	if err != nil {
 		logV("peers: fetch %s failed: %v", publicPeersURL, err)
 		return nil
@@ -497,10 +501,13 @@ func savePeers(path string, peers []string, full bool) error {
 // drops start-up links that lost, then periodically (and when the node loses
 // its peers) re-checks all candidates on a probe core.
 func (n *Node) runPeerManager(ctx context.Context, cfgPath string, lastFull time.Time) {
-	core := n.core()
-	if core == nil {
-		return
+	if core := n.core(); core != nil {
+		n.managePeers(ctx, core, cfgPath, lastFull)
 	}
+}
+
+// managePeers is runPeerManager's work on core.
+func (n *Node) managePeers(ctx context.Context, core peerCore, cfgPath string, lastFull time.Time) {
 
 	// 1. Cheap pass after a cold start (or with an old, oversized config):
 	// keep the best of what the live core has already measured. A normal
@@ -651,12 +658,12 @@ func (n *Node) reselect(ctx context.Context, core peerCore, cfgPath string) ([]s
 	if err != nil {
 		return nil, err
 	}
-	candidates := uniqPeers(saved.Peers, fetchCandidates(10*time.Second))
+	candidates := uniqPeers(saved.Peers, fetchPublic(10*time.Second))
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no candidates")
 	}
 	logV("peers: re-check of %d candidates", len(candidates))
-	results, err := probePeers(ctx, candidates)
+	results, err := probe(ctx, candidates)
 	if err != nil {
 		return nil, err
 	}

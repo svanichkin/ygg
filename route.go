@@ -7,6 +7,7 @@ import (
 
 	iwt "github.com/Arceliar/ironwood/types"
 	"github.com/yggdrasil-network/yggdrasil-go/src/address"
+	ycore "github.com/yggdrasil-network/yggdrasil-go/src/core"
 )
 
 // Fresh routes.
@@ -121,18 +122,24 @@ func (n *Node) repairPaths(stop <-chan struct{}) {
 		if core == nil {
 			return
 		}
-		known := map[string]bool{}
-		for _, p := range core.GetPaths() {
-			known[string(p.Key)] = true
+		repairStep(core, core.GetPaths(), core.GetSessions())
+	}
+}
+
+// repairStep asks for a path to each session's node with none known, and
+// repairs the sessions that never received anything (see above).
+func repairStep(core *ycore.Core, paths []ycore.PathEntryInfo, sessions []ycore.SessionInfo) {
+	known := map[string]bool{}
+	for _, p := range paths {
+		known[string(p.Key)] = true
+	}
+	for _, s := range sessions {
+		if !known[string(s.Key)] {
+			core.PacketConn.PacketConn.SendLookup(s.Key)
 		}
-		for _, s := range core.GetSessions() {
-			if !known[string(s.Key)] {
-				core.PacketConn.PacketConn.SendLookup(s.Key)
-			}
-			if s.RXBytes == 0 && s.Uptime >= repairNoRxAfter && s.Uptime < repairNoRxFor {
-				core.PacketConn.PacketConn.SendLookup(s.Key)
-				_, _ = core.WriteTo([]byte{0}, iwt.Addr(s.Key))
-			}
+		if s.RXBytes == 0 && s.Uptime >= repairNoRxAfter && s.Uptime < repairNoRxFor {
+			core.PacketConn.PacketConn.SendLookup(s.Key)
+			_, _ = core.WriteTo([]byte{0}, iwt.Addr(s.Key))
 		}
 	}
 }

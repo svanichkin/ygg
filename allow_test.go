@@ -159,11 +159,17 @@ func TestSetDirectOnTheFly(t *testing.T) {
 	if !waitFor(context.Background(), 10*time.Second, func() bool { return !directUp(a, bIP) }) {
 		t.Fatal("the direct link outlived SetDirect(false)")
 	}
+	runs := func() int {
+		directRuns.Lock()
+		defer directRuns.Unlock()
+		return len(directRuns.by[bIP.String()])
+	}
+	// The run that was stopped ends after its link has closed.
+	if !waitFor(context.Background(), 10*time.Second, func() bool { return runs() == 0 }) {
+		t.Fatal("the stopped run did not end")
+	}
 	a.StartDirect(bIP.String())() // off: nothing
-	directRuns.Lock()
-	runs := len(directRuns.by[bIP.String()])
-	directRuns.Unlock()
-	if runs != 0 {
+	if runs := runs(); runs != 0 {
 		t.Fatalf("StartDirect with direct links off started %d runs", runs)
 	}
 

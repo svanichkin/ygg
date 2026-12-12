@@ -76,7 +76,6 @@ const (
 	// responder sends packets to the initiator's candidates; the initiator
 	// tries its QUIC dials for as long.
 	directPunchEvery = 100 * time.Millisecond
-	directPunchFor   = 10 * time.Second
 	// directSTUNWait bounds the STUN query.
 	directSTUNWait = 2 * time.Second
 	// directControlWait bounds the exchange over Yggdrasil.
@@ -86,9 +85,7 @@ const (
 	// tried again at once. A link that was worse than the route is left
 	// out next time, and the next attempt comes after directDegradedRetry;
 	// once every candidate was found worse, the attempts stop.
-	directRetry         = 30 * time.Second
-	directDegradedRetry = 10 * time.Second
-	directAttempts      = 3
+	directAttempts = 3
 	// directPickWait: after the first candidate connects, how long the
 	// others get to connect too, so the one with the shortest round trip
 	// can be picked.
@@ -103,9 +100,26 @@ const (
 	directVersion = 2
 )
 
-// directLinkWait bounds the Yggdrasil handshake over a new QUIC link (a
-// variable for tests).
-var directLinkWait = 10 * time.Second
+// Variables for tests. directLinkWait bounds the Yggdrasil handshake over a
+// new QUIC link. directPunchFor: how long the responder punches and the
+// initiator dials (see directPunchEvery). directRetry and directDegradedRetry:
+// see directAttempts. directTick: how often a link is checked
+// (directCheckEvery). directServeVersion: the version the service answers
+// with.
+var (
+	directLinkWait      = 10 * time.Second
+	directPunchFor      = 10 * time.Second
+	directRetry         = 30 * time.Second
+	directDegradedRetry = 10 * time.Second
+	directTick          = directCheckEvery
+	directServeVersion  = directVersion
+
+	// The sockets of direct links and the machine's addresses.
+	directListenUDP = net.ListenUDP
+	interfaceAddrs  = net.InterfaceAddrs
+	// One attempt of keepDirect.
+	directAttempt = (*Node).directOnce
+)
 
 var directEnabled bool
 
@@ -261,7 +275,7 @@ func (s *directService) localYggAddr() (string, error) {
 		}
 		// ListenLocal: AllowedPublicKeys does not apply. Only this process
 		// reaches it, with streams that carried the token.
-		yl, err := core.ListenLocal(&url.URL{Scheme: "tcp", Host: "127.0.0.1:0"}, "")
+		yl, err := listenLocal(core, &url.URL{Scheme: "tcp", Host: "127.0.0.1:0"})
 		if err != nil {
 			return "", err
 		}
@@ -280,7 +294,7 @@ func (s *directService) serve(c net.Conn) {
 		return
 	}
 	reply := func(h directHello) {
-		h.V = directVersion
+		h.V = directServeVersion
 		h.Key = hex.EncodeToString(s.node.selfKey())
 		_ = writeDirectHello(c, h)
 	}
@@ -469,15 +483,16 @@ func StartDirect(peerIPv6 string) (stop func()) {
 // StartDirect is the package-level StartDirect for this node.
 func (n *Node) StartDirect(peerIPv6 string) (stop func()) {
 	ip := net.ParseIP(trimBrackets(peerIPv6))
-	if ip == nil || !in0200(ip) || !n.directOn() || !isAllowed(ip.String()) {
+	if ip == nil || !in0200(ip) {
 		return func() {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	peer := ip.String()
+	// Registered first, then checked: a stop (SetDirect(false), the last
+	// undo of AllowDirect) looks for the registration, so one that comes
+	// meanwhile is not missed.
 	addDirectRun(peer, &cancel)
 	if !n.directOn() || !isAllowed(peer) {
-		// Taken back between the check above and the registration, which
-		// a stop looks for: no run.
 		removeDirectRun(peer, &cancel)
 		cancel()
 		return func() {}
@@ -505,7 +520,7 @@ func (n *Node) keepDirect(ctx context.Context, ip net.IP) {
 	}
 	avoid := map[netip.AddrPort]bool{} // candidates found worse than the route
 	for failures := 0; failures < directAttempts && ctx.Err() == nil; {
-		up, via, err := n.directOnce(ctx, ip, avoid)
+		up, via, err := directAttempt(n, ctx, ip, avoid)
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -631,7 +646,7 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 	}
 
 	// The relay the core peers through.
-	relay, err := net.Listen("tcp", "127.0.0.1:0")
+	relay, err := listenLoopback()
 	if err != nil {
 		return false, via, err
 	}
@@ -642,17 +657,7 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 			if err != nil {
 				return
 			}
-			go func() {
-				st, err := qc.OpenStreamSync(qc.Context())
-				if err == nil {
-					_, err = st.Write(token)
-				}
-				if err != nil {
-					_ = lc.Close()
-					return
-				}
-				pipe(lc, st)
-			}()
+			go relayStream(qc, token, lc)
 		}
 	}()
 	u := &url.URL{Scheme: "tcp", Host: relay.Addr().String(), RawQuery: "key=" + hex.EncodeToString(key)}
@@ -661,23 +666,23 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 	defer directLinks.Delete(uri)
 	// peering: the core peers over the link (it carries the traffic) or not
 	// (parked, see directSwitch).
+	// AddPeer of the relay (a new URI) and RemovePeer of it once added do
+	// not fail; a link that does not come up times out below.
 	peering := false
-	setPeering := func(on bool) error {
-		if on == peering {
-			return nil
-		}
+	setPeering := func(on bool) {
 		peering = on
 		if !on {
-			return core.RemovePeer(u, "")
+			_ = core.RemovePeer(u, "")
+			return
 		}
-		if err := core.AddPeer(u, ""); err != nil {
-			peering = false
-			return err
-		}
+		_ = core.AddPeer(u, "")
 		core.RetryPeersNow()
-		return nil
 	}
-	defer func() { _ = setPeering(false) }()
+	defer func() {
+		if peering {
+			setPeering(false)
+		}
+	}()
 	linkUp := func() bool {
 		for _, p := range core.GetPeers() {
 			if p.URI == uri && isUp(p) {
@@ -686,15 +691,13 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 		}
 		return false
 	}
-	if err := setPeering(true); err != nil {
-		return false, via, err
-	}
+	setPeering(true)
 	if !waitFor(ctx, directLinkWait, linkUp) {
 		return false, via, fmt.Errorf("yggdrasil handshake over the direct link timed out")
 	}
 	directLogf("%s: direct link up via %s (the Yggdrasil route: %s)", peer, qc.RemoteAddr(), health.routeRTT.Round(time.Millisecond))
 	var sw directSwitch
-	tick := time.NewTicker(directCheckEvery)
+	tick := time.NewTicker(directTick)
 	defer tick.Stop()
 	for checks := 1; ; checks++ {
 		select {
@@ -712,9 +715,7 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 				continue
 			}
 			route := sw.routeRTT()
-			if err := setPeering(true); err != nil {
-				return true, via, err
-			}
+			setPeering(true)
 			if !waitFor(ctx, directLinkWait, linkUp) {
 				return true, via, fmt.Errorf("yggdrasil handshake over the parked direct link timed out")
 			}
@@ -732,9 +733,7 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 			return true, via, fmt.Errorf("%w: %s", errDirectDegraded, why)
 		}
 		if worse {
-			if err := setPeering(false); err != nil {
-				return true, via, err
-			}
+			setPeering(false)
 			sw.park(now)
 			directLogf("%s: the direct link is worse than the Yggdrasil route (%s): traffic back on the route, the link kept aside for at least %s",
 				peer, why, sw.hold)
@@ -745,6 +744,20 @@ func (n *Node) directOnce(ctx context.Context, ip net.IP, avoid map[netip.AddrPo
 				st.SmoothedRTT.Round(time.Millisecond), probe.latency().Round(time.Millisecond), st.PacketsLost, st.PacketsSent)
 		}
 	}
+}
+
+// relayStream carries a connection of the core to the relay over a new
+// stream of qc, which starts with the token.
+func relayStream(qc *quic.Conn, token []byte, lc net.Conn) {
+	st, err := qc.OpenStreamSync(qc.Context())
+	if err == nil {
+		_, err = st.Write(token)
+	}
+	if err != nil {
+		_ = lc.Close()
+		return
+	}
+	pipe(lc, st)
 }
 
 // dialDirectService dials the peer's direct service in short attempts:
@@ -868,12 +881,12 @@ func punch(ctx context.Context, tr *quic.Transport, cands []netip.AddrPort) {
 // its candidates: the public addresses STUN reports and the machine's own
 // addresses, all with the socket's port.
 func openDirectSocket() (*net.UDPConn, []string, error) {
-	sock, err := net.ListenUDP("udp", &net.UDPAddr{})
+	sock, err := directListenUDP("udp", &net.UDPAddr{})
 	if err != nil {
 		return nil, nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), directSTUNWait)
-	public := stunDiscover(ctx, sock)
+	public := stunDiscover(ctx, sock, stunServers)
 	cancel()
 	port := uint16(sock.LocalAddr().(*net.UDPAddr).Port)
 	return sock, directCandidates(public, localAddrs(), port), nil
@@ -903,7 +916,7 @@ func directCandidates(public []netip.AddrPort, local []netip.Addr, port uint16) 
 }
 
 func localAddrs() []netip.Addr {
-	addrs, err := net.InterfaceAddrs()
+	addrs, err := interfaceAddrs()
 	if err != nil {
 		return nil
 	}
@@ -992,11 +1005,8 @@ func trimBrackets(s string) string {
 }
 
 func writeDirectHello(w io.Writer, h directHello) error {
-	b, err := json.Marshal(h)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(append(b, '\n'))
+	b, _ := json.Marshal(h) // strings and numbers: cannot fail
+	_, err := w.Write(append(b, '\n'))
 	return err
 }
 
@@ -1031,15 +1041,10 @@ var (
 // certificate is a throwaway and is not checked.
 func directTLS(server bool) *tls.Config {
 	directCertOnce.Do(func() {
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return
-		}
+		// Neither can fail: crypto/rand and an ed25519 key.
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(10 * 365 * 24 * time.Hour)}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-		if err != nil {
-			return
-		}
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
 		directCert = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	})
 	cfg := &tls.Config{NextProtos: []string{directALPN}, MinVersion: tls.VersionTLS13}

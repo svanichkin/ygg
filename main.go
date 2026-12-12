@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,9 +37,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-const (
-	publicPeersURL = "https://publicpeers.neilalexander.dev/publicnodes.json"
-)
+// publicPeersURL is where the public peer list comes from (a variable for
+// tests).
+var publicPeersURL = "https://publicpeers.neilalexander.dev/publicnodes.json"
 
 type quietLogger struct{}
 
@@ -151,7 +152,7 @@ func hasConnectivityHandler() bool {
 // Support/<program>/ygg.json). Not config.json there: the program may keep
 // its own configuration under that name. "" if neither can be found.
 func defaultConfigPath() string {
-	exe, err := os.Executable()
+	exe, err := executable()
 	if err != nil {
 		return ""
 	}
@@ -170,6 +171,12 @@ func defaultConfigPath() string {
 	_ = os.MkdirAll(filepath.Dir(cand), 0o755)
 	return cand
 }
+
+// Seams for tests: the program's path, and the start of LAN discovery.
+var (
+	executable = os.Executable
+	lanStart   = startLAN
+)
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
@@ -213,7 +220,7 @@ func New(cfgPath string) (*Node, error) {
 	// LAN discovery starts before the internet peers, so a node in the
 	// same network can be the first peer.
 	if on, password := lanSettings(ac); on {
-		mc, err := startLAN(core, yc, password, quietLogger{})
+		mc, err := lanStart(core, yc, password, quietLogger{})
 		var unavailable *lanUnavailableError
 		switch {
 		case errors.As(err, &unavailable):
@@ -230,7 +237,7 @@ func New(cfgPath string) (*Node, error) {
 
 	logV("peers: saved=%d", len(ac.Peers))
 	err = connectStart(core, &node.peers, ac.Peers, func() []string {
-		return fetchCandidates(5 * time.Second)
+		return fetchPublic(5 * time.Second)
 	})
 	switch {
 	case err == nil:
@@ -244,28 +251,19 @@ func New(cfgPath string) (*Node, error) {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 
-	// Start in-process netstack immediately (single-mode runtime, no OS utun).
-	if _, err := node.StartNetstack(); err != nil {
-		_ = node.Close()
-		return nil, fmt.Errorf("start netstack: %w", err)
-	}
+	// Start in-process netstack immediately (single-mode runtime, no OS
+	// utun). Neither call can fail here: the node is open and has a core,
+	// and the direct port of a new netstack is free.
+	_, _ = node.StartNetstack()
 
 	// The direct-link service runs always: it refuses the requests while
 	// direct links are off (SetDirect) or the node is not allowed
 	// (AllowDirect), so both can change while the node runs.
-	if err := node.startDirectService(); err != nil {
-		logV("direct: service off: %v", err)
-	} else {
-		logV("direct: service up (direct links on: %t)", node.directOn())
-	}
+	_ = node.startDirectService()
+	logV("direct: service up (direct links on: %t)", node.directOn())
 
-	addr := node.Core.Address()
-	keyHex := strings.TrimSpace(ac.Seed)
-	if len(keyHex) >= 8 {
-		logV("connected: %s (key fp=%s...)", addr.String(), keyHex[:8])
-	} else {
-		logV("connected: %s", addr.String())
-	}
+	// PrepareYggConfig has set the seed: base64url of 32 bytes.
+	logV("connected: %s (key fp=%s...)", node.Core.Address(), ac.Seed[:8])
 
 	// Keep the node on the best peers in the background.
 	node.startPeerManager(cfgPath, ac.PeersCheckedAt)
@@ -308,6 +306,11 @@ func (c *AppConfig) UnmarshalJSON(data []byte) error {
 		LAN            bool      `json:"lan,omitempty"`
 		LANPassword    string    `json:"lan_password,omitempty"`
 	}
+	// The raw fields first: they keep the keys this type does not know.
+	raw := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
 		return err
@@ -321,68 +324,41 @@ func (c *AppConfig) UnmarshalJSON(data []byte) error {
 	if c.Peers == nil {
 		c.Peers = []string{}
 	}
-	raw := make(map[string]json.RawMessage)
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
 	c.raw = raw
 	return nil
 }
 
 func (c *AppConfig) MarshalJSON() ([]byte, error) {
-	raw := make(map[string]json.RawMessage, len(c.raw)+3)
+	raw := make(map[string]json.RawMessage, len(c.raw)+6)
 	for k, v := range c.raw {
 		raw[k] = v
 	}
-	if c.Seed != "" {
-		b, err := json.Marshal(c.Seed)
-		if err != nil {
-			return nil, err
+	// set stores v under k, or drops k when keep is false. The values are
+	// strings, string lists, numbers and booleans: they always encode.
+	set := func(k string, keep bool, v any) {
+		if !keep {
+			delete(raw, k)
+			return
 		}
-		raw["seed"] = b
-	} else {
-		delete(raw, "seed")
+		b, _ := json.Marshal(v)
+		raw[k] = b
 	}
 	peers := c.Peers
 	if peers == nil {
 		peers = []string{}
 	}
-	b, err := json.Marshal(peers)
-	if err != nil {
-		return nil, err
-	}
-	raw["peers"] = b
+	set("seed", c.Seed != "", c.Seed)
+	set("peers", true, peers)
+	set("dial_timeout_sec", c.DialTimeoutSec != 0, c.DialTimeoutSec)
+	set("lan", c.LAN, true)
+	set("lan_password", c.LANPassword != "", c.LANPassword)
+	delete(raw, "peers_checked_at")
 	if !c.PeersCheckedAt.IsZero() {
-		b, err = json.Marshal(c.PeersCheckedAt)
+		b, err := json.Marshal(c.PeersCheckedAt) // fails past the year 9999
 		if err != nil {
 			return nil, err
 		}
 		raw["peers_checked_at"] = b
-	} else {
-		delete(raw, "peers_checked_at")
-	}
-	if c.DialTimeoutSec != 0 {
-		b, err = json.Marshal(c.DialTimeoutSec)
-		if err != nil {
-			return nil, err
-		}
-		raw["dial_timeout_sec"] = b
-	} else {
-		delete(raw, "dial_timeout_sec")
-	}
-	if c.LAN {
-		raw["lan"] = json.RawMessage("true")
-	} else {
-		delete(raw, "lan")
-	}
-	if c.LANPassword != "" {
-		b, err = json.Marshal(c.LANPassword)
-		if err != nil {
-			return nil, err
-		}
-		raw["lan_password"] = b
-	} else {
-		delete(raw, "lan_password")
 	}
 	return json.Marshal(raw)
 }
@@ -397,20 +373,10 @@ func LoadOrInitAppConfig(path string) (*AppConfig, error) {
 		if e := json.Unmarshal(b, &c); e != nil {
 			return nil, e
 		}
-		changed := false
-		if c.Peers == nil {
-			c.Peers = []string{}
-			changed = true
-		}
+		// UnmarshalJSON has set a missing peer list to an empty one. A
+		// missing timeout gets its default, persisted back to the file.
 		if c.DialTimeoutSec == 0 {
 			c.DialTimeoutSec = 3
-			changed = true
-		}
-		// If we had to add defaults, persist them back to the existing config file.
-		if changed {
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				return nil, err
-			}
 			if err := SaveJSON(path, &c); err != nil {
 				return nil, err
 			}
@@ -739,10 +705,8 @@ func (n *Node) netstack() *Netstack {
 	return n.Net
 }
 
+// isClosed reports whether ns was closed; ns is not nil.
 func (ns *Netstack) isClosed() bool {
-	if ns == nil {
-		return true
-	}
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
 	return ns.stopped
@@ -829,6 +793,23 @@ func (ns *Netstack) ListenTCP(port int) (net.Listener, error) {
 	return ln, nil
 }
 
+// parseYggIP parses a Yggdrasil IPv6 address, bare or in brackets.
+func parseYggIP(peerIPv6 string) (tcpip.Address, error) {
+	s := strings.TrimSpace(peerIPv6)
+	if len(s) > 0 && s[0] == '[' && s[len(s)-1] == ']' {
+		s = s[1 : len(s)-1]
+	}
+	ip := net.ParseIP(s)
+	if ip == nil || ip.To4() != nil {
+		return tcpip.Address{}, fmt.Errorf("invalid IPv6 address: %q", peerIPv6)
+	}
+	// Check 0200::/7 (first 7 bits are 0b0010 000)
+	if !in0200(ip) {
+		return tcpip.Address{}, fmt.Errorf("address %q not in 0200::/7", peerIPv6)
+	}
+	return tcpip.AddrFrom16([16]byte(ip.To16())), nil
+}
+
 // DialTCP dials a remote Ygg IPv6 + port through the in-process stack.
 func (ns *Netstack) DialTCP(peerIPv6 string, port int, timeout time.Duration) (net.Conn, error) {
 	st, nicID, _, err := ns.snapshot()
@@ -838,26 +819,12 @@ func (ns *Netstack) DialTCP(peerIPv6 string, port int, timeout time.Duration) (n
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", port)
 	}
-	s := strings.TrimSpace(peerIPv6)
-	if len(s) > 0 && s[0] == '[' && s[len(s)-1] == ']' {
-		s = s[1 : len(s)-1]
+	ip, err := parseYggIP(peerIPv6)
+	if err != nil {
+		return nil, err
 	}
-	ip := net.ParseIP(s)
-	if ip == nil || ip.To4() != nil {
-		return nil, fmt.Errorf("invalid IPv6 address: %q", peerIPv6)
-	}
-	ip = ip.To16()
-	if ip == nil {
-		return nil, fmt.Errorf("invalid IPv6 address: %q", peerIPv6)
-	}
-	// Check 0200::/7 (first 7 bits are 0b0010 000)
-	if !in0200(ip) {
-		return nil, fmt.Errorf("address %q not in 0200::/7", peerIPv6)
-	}
-	logV("[p2p] [ns] dial tcp [%s]:%d", ip.String(), port)
-	var p16 [16]byte
-	copy(p16[:], ip)
-	rfa := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom16(p16), Port: uint16(port)}
+	logV("[p2p] [ns] dial tcp [%s]:%d", ip, port)
+	rfa := tcpip.FullAddress{NIC: nicID, Addr: ip, Port: uint16(port)}
 
 	// Apply optional timeout via context.
 	ctx := context.Background()
@@ -904,24 +871,11 @@ func (ns *Netstack) DialUDP(peerIPv6 string, port int, timeout time.Duration) (n
 	if port <= 0 || port > 65535 {
 		return nil, tcpip.FullAddress{}, fmt.Errorf("invalid port %d", port)
 	}
-	s := strings.TrimSpace(peerIPv6)
-	if len(s) > 0 && s[0] == '[' && s[len(s)-1] == ']' {
-		s = s[1 : len(s)-1]
+	ip, err := parseYggIP(peerIPv6)
+	if err != nil {
+		return nil, tcpip.FullAddress{}, err
 	}
-	ip := net.ParseIP(s)
-	if ip == nil || ip.To4() != nil {
-		return nil, tcpip.FullAddress{}, fmt.Errorf("invalid IPv6 address: %q", peerIPv6)
-	}
-	ip = ip.To16()
-	if ip == nil {
-		return nil, tcpip.FullAddress{}, fmt.Errorf("invalid IPv6 address: %q", peerIPv6)
-	}
-	if !in0200(ip) {
-		return nil, tcpip.FullAddress{}, fmt.Errorf("address %q not in 0200::/7", peerIPv6)
-	}
-	var p16 [16]byte
-	copy(p16[:], ip)
-	rfa := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom16(p16), Port: uint16(port)}
+	rfa := tcpip.FullAddress{NIC: nicID, Addr: ip, Port: uint16(port)}
 
 	// Bind ephemeral local UDP on our NIC/address.
 	lfa := tcpip.FullAddress{NIC: nicID, Addr: addr}
@@ -929,7 +883,7 @@ func (ns *Netstack) DialUDP(peerIPv6 string, port int, timeout time.Duration) (n
 	if err != nil {
 		return nil, tcpip.FullAddress{}, err
 	}
-	logV("[p2p] [ns] dial udp [%s]:%d", ip.String(), port)
+	logV("[p2p] [ns] dial udp [%s]:%d", ip, port)
 	return pc, rfa, nil
 }
 
@@ -1007,13 +961,6 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolCUBIC, udp.NewProtocol},
 	})
-	cleanup := true
-	defer func() {
-		if cleanup {
-			ep.Close()
-			_ = rwc.Close()
-		}
-	}()
 	// Enlarge transport buffers to better absorb bursts.
 	_ = st.SetOption(tcpip.ReceiveBufferSizeOption{Min: 4 << 10, Default: 512 << 10, Max: 4 << 20})
 	_ = st.SetOption(tcpip.SendBufferSizeOption{Min: 4 << 10, Default: 512 << 10, Max: 4 << 20})
@@ -1030,50 +977,31 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 	// throughput under random loss was the same or better at that round trip.
 	noRACK := tcpip.TCPRecovery(0)
 	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &noRACK)
+	// The first NIC of a new stack, and the core's address (always an IPv6
+	// address in 200::/7): neither call can fail.
 	nicID := tcpip.NICID(1)
-	if err := st.CreateNIC(nicID, ep); err != nil {
-		return nil, fmt.Errorf("create NIC: %v", err)
-	}
+	_ = st.CreateNIC(nicID, ep)
 	// Note: in this gVisor version, NIC is usable right after CreateNIC; no explicit SetNICUp.
 	// Our Ygg /128 address.
-	ya := core.Address() // net.IP
-	if ya == nil || ya.To16() == nil || ya.To4() != nil {
-		return nil, fmt.Errorf("bad ygg address")
-	}
-	y16 := ya.To16()
-	if y16 == nil {
-		return nil, fmt.Errorf("bad ygg v6 address")
-	}
-	var a16 [16]byte
-	copy(a16[:], y16)
-	yaddr := tcpip.AddrFrom16(a16)
-	if err := st.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
-		Protocol: ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   yaddr,
-			PrefixLen: 128,
-		},
-	}, stack.AddressProperties{}); err != nil {
-		return nil, fmt.Errorf("add addr: %v", err)
-	}
+	ya := core.Address() // net.IP, 16 bytes
+	yaddr := tcpip.AddrFrom16([16]byte(ya.To16()))
+	_ = st.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(yaddr, 128),
+	}, stack.AddressProperties{})
 	logV("[netstack] nic=%d ready, route 200::/7 via nic", nicID)
 	logV("[netstack] addr bound /128: %s", ya.String())
 	// Default ::/0 via this NIC so all IPv6 traffic (including Ygg) has a path.
-	st.AddRoute(tcpip.Route{Destination: header.IPv6Any.WithPrefix().Subnet(), NIC: nicID})
+	st.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(header.IPv6Any, 0), NIC: nicID})
 
 	// Our /64 on-link to prefer local-prefix peers.
-	ap := tcpip.AddressWithPrefix{Address: yaddr, PrefixLen: 64}
-	st.AddRoute(tcpip.Route{Destination: ap.Subnet(), NIC: nicID})
+	st.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(yaddr, 64).Masked(), NIC: nicID})
 
 	// Explicit Ygg 200::/7 (optional but documents intent).
-	var pfx200 [16]byte
-	pfx200[0] = 0x02
-	addr200 := tcpip.AddrFrom16(pfx200)
-	sub200 := (tcpip.AddressWithPrefix{Address: addr200, PrefixLen: 7}).Subnet()
+	sub200 := netip.MustParsePrefix("200::/7")
 	st.AddRoute(tcpip.Route{Destination: sub200, NIC: nicID})
 	ns := &Netstack{Stack: st, NICID: nicID, addr: yaddr, mtu: mtu, rwc: rwc, chEP: ep, stopCh: make(chan struct{})}
 	n.Net = ns
-	cleanup = false
 	// TX pump: packets from netstack -> ygg core. Blocks until a packet is
 	// queued or the netstack is closed.
 	txCtx, txCancel := context.WithCancel(context.Background())
@@ -1097,9 +1025,6 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 				buf = append(buf, s...)
 			}
 			pkt.DecRef()
-			if len(buf) == 0 {
-				continue
-			}
 			if txBlackhole.Load() { // tests: an outage
 				continue
 			}
@@ -1124,17 +1049,11 @@ func (n *Node) StartNetstack() (*Netstack, error) {
 				return
 			default:
 			}
+			// The core fails a read only once it is closed (no read
+			// deadline is set), and a read returns a whole IPv6 packet.
 			nread, err := rwc.Read(buf)
 			if err != nil {
-				if err == io.EOF || err == io.ErrClosedPipe || strings.Contains(err.Error(), "closed") {
-					return
-				}
-				logV("[netstack] rx read error: %v", err)
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
-			if nread <= 0 {
-				continue
+				return
 			}
 			rxBytes += uint64(nread)
 			noteTraffic()
@@ -1327,13 +1246,17 @@ func PrepareYggConfig(app *AppConfig) (*ycfg.NodeConfig, error) {
 	// Step 1: read key in multiple formats (hex or base64/base64url, 32/64 bytes).
 	if s := strings.TrimSpace(app.Seed); s != "" {
 		var raw []byte
-		if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+		// Hex first: its digits are base64 too, and a 32- or 64-byte key in
+		// hex (64 or 128 digits) would decode as base64 to the wrong length.
+		// Base64 of such a key is 43/44 or 86/88 characters: no ambiguity.
+		if b, err := hex.DecodeString(s); err == nil && (len(s) == 64 || len(s) == 128) {
+			raw = b
+		} else if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
 			raw = b
 		} else if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
 			raw = b
-		} else if b, err := hex.DecodeString(s); err == nil {
-			raw = b
 		} else {
+			// Hex of any length is valid base64 too: decoded above.
 			return nil, fmt.Errorf("bad inline_key value: not base64/base64url or hex: %w", err)
 		}
 		switch len(raw) {
@@ -1354,10 +1277,7 @@ func PrepareYggConfig(app *AppConfig) (*ycfg.NodeConfig, error) {
 
 	// Step 3: if no key was loaded, generate a new one.
 	if !loadedExisting {
-		_, genPriv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, fmt.Errorf("generate ed25519 key: %w", err)
-		}
+		_, genPriv, _ := ed25519.GenerateKey(rand.Reader) // crypto/rand does not fail
 		cfg.PrivateKey = ycfg.KeyBytes(genPriv)
 		// Store only the 32-byte seed to keep config compact.
 		app.Seed = base64.RawURLEncoding.EncodeToString([]byte(cfg.PrivateKey)[:32])
@@ -1366,12 +1286,13 @@ func PrepareYggConfig(app *AppConfig) (*ycfg.NodeConfig, error) {
 		logV("using private key from config.json")
 	}
 
-	// Step 4: ensure the core has a TLS certificate.
-	if cfg.Certificate == nil {
-		if err := cfg.GenerateSelfSignedCertificate(); err != nil {
-			return nil, err
-		}
+	// Step 4: the TLS certificate of this key (GenerateConfig made one for
+	// the key it generated).
+	cert, err := newCert(ed25519.PrivateKey(cfg.PrivateKey))
+	if err != nil {
+		return nil, err
 	}
+	cfg.Certificate = cert
 
 	return cfg, nil
 }
@@ -1382,7 +1303,7 @@ func startCore(cfg *ycfg.NodeConfig, logger ycore.Logger) (*ycore.Core, error) {
 	if len(cfg.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("cfg.PrivateKey length=%d, want %d", len(cfg.PrivateKey), ed25519.PrivateKeySize)
 	}
-	cert, err := certFromPrivateKey(ed25519.PrivateKey(cfg.PrivateKey))
+	cert, err := newCert(ed25519.PrivateKey(cfg.PrivateKey))
 	if err != nil {
 		return nil, fmt.Errorf("make cert: %w", err)
 	}

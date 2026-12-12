@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -48,8 +49,9 @@ var supportedPeerSchemes = map[string]struct{}{
 	"wss":      {},
 }
 
-// fetchPeersFromURL downloads the JSON peer list and returns usable endpoints.
-func fetchPeersFromURL(timeout time.Duration) ([]string, error) {
+// fetchPeersFromURL downloads the JSON peer list at rawURL and returns usable
+// endpoints.
+func fetchPeersFromURL(rawURL string, timeout time.Duration) ([]string, error) {
 	ctx := context.Background()
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -58,7 +60,7 @@ func fetchPeersFromURL(timeout time.Duration) ([]string, error) {
 	}
 
 	cl := &http.Client{Timeout: timeout}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicPeersURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +107,7 @@ func fetchPeersFromURL(timeout time.Duration) ([]string, error) {
 	}
 
 	if len(out) == 0 {
-		return nil, fmt.Errorf("no peers found in %s", publicPeersURL)
+		return nil, fmt.Errorf("no peers found in %s", rawURL)
 	}
 	return out, nil
 }
@@ -144,6 +146,15 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// Seams for tests: the TLS certificate of a core, a TCP listener on the
+// loopback address (LAN discovery's proxy, a direct link's relay), and a
+// local listener of a core (LAN and direct links come in through it).
+var (
+	newCert        = certFromPrivateKey
+	listenLoopback = func() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+	listenLocal    = func(c *ycore.Core, u *url.URL) (*ycore.Listener, error) { return c.ListenLocal(u, "") }
+)
+
 // certFromPrivateKey creates a self-signed TLS cert using the provided ed25519 private key.
 func certFromPrivateKey(priv ed25519.PrivateKey) (*tls.Certificate, error) {
 	tpl := &x509.Certificate{
@@ -155,12 +166,10 @@ func certFromPrivateKey(priv ed25519.PrivateKey) (*tls.Certificate, error) {
 		BasicConstraintsValid: true,
 	}
 	pub := priv.Public().(ed25519.PublicKey)
+	// Cannot fail for an ed25519 key and this template; the error is passed
+	// on all the same.
 	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, pub, priv)
-	if err != nil {
-		return nil, err
-	}
-	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	return cert, nil
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, err
 }
 
 // hasUp reports whether the core has at least one peer that completed the

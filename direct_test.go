@@ -28,6 +28,9 @@ var liveSTUNServers = stunServers
 func init() {
 	stunServers = nil
 	directLinkWait = time.Second
+	directPunchFor = 3 * time.Second
+	directRetry, directDegradedRetry = 200*time.Millisecond, 100*time.Millisecond
+	directTick = 100 * time.Millisecond
 }
 
 func TestSTUNResponseParsing(t *testing.T) {
@@ -293,7 +296,6 @@ func TestSTUNLive(t *testing.T) {
 	if os.Getenv("YGG_LIVE") == "" {
 		t.Skip("set YGG_LIVE=1 to ask the real STUN servers")
 	}
-	stunServers = liveSTUNServers
 	sock, cands, err := openDirectSocket()
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +304,7 @@ func TestSTUNLive(t *testing.T) {
 	t.Logf("candidates: %v", cands)
 	ctx, cancel := context.WithTimeout(context.Background(), directSTUNWait)
 	defer cancel()
-	public := stunDiscover(ctx, sock)
+	public := stunDiscover(ctx, sock, liveSTUNServers)
 	if len(public) == 0 {
 		t.Fatal("no STUN server answered")
 	}

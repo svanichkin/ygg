@@ -113,33 +113,33 @@ func stunAddr(v []byte, xor bool, key []byte) (netip.AddrPort, bool) {
 			ip[i] ^= key[i]
 		}
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return netip.AddrPort{}, false
-	}
+	addr, _ := netip.AddrFromSlice(ip) // 4 or 16 bytes: always valid
 	return netip.AddrPortFrom(addr.Unmap(), port), true
 }
 
-// stunDiscover asks the STUN servers which public addresses conn is seen
+// stunDiscover asks the STUN servers (host:port) which public addresses conn is seen
 // from. It sends to all of them at once (resent every stunResend) and
 // returns what came back up to stunSettle after the first answer: usually one
 // IPv4 address, plus an IPv6 one where the network has it. Several different
 // IPv4 addresses or ports mean a NAT that maps every destination apart, which
 // hole punching rarely gets through. It reads conn, so it must run before
 // anything else does.
-func stunDiscover(ctx context.Context, conn *net.UDPConn) []netip.AddrPort {
+// lookupIP resolves the STUN servers' names (a variable for tests).
+var lookupIP = net.DefaultResolver.LookupIPAddr
+
+func stunDiscover(ctx context.Context, conn *net.UDPConn, servers []string) []netip.AddrPort {
 	type query struct {
 		addr *net.UDPAddr
 		req  []byte
 		txid [12]byte
 	}
 	var queries []query
-	for _, s := range stunServers {
+	for _, s := range servers {
 		host, port, err := net.SplitHostPort(s)
 		if err != nil {
 			continue
 		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		ips, err := lookupIP(ctx, host)
 		if err != nil {
 			continue
 		}

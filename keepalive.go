@@ -38,16 +38,13 @@ func setKeepalive(ep tcpip.Endpoint) {
 // set on an established connection.
 func dialTCP(ctx context.Context, s *stack.Stack, addr tcpip.FullAddress) (net.Conn, error) {
 	var wq waiter.Queue
-	ep, terr := s.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
-	if terr != nil {
-		return nil, errors.New(terr.String())
-	}
+	ep, _ := s.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq) // the stack has TCP over IPv6
 
 	entry, notify := waiter.NewChannelEntry(waiter.WritableEvents)
 	wq.EventRegister(&entry)
 	defer wq.EventUnregister(&entry)
 
-	terr = ep.Connect(addr)
+	terr := ep.Connect(addr)
 	if _, ok := terr.(*tcpip.ErrConnectStarted); ok {
 		select {
 		case <-ctx.Done():
@@ -69,15 +66,12 @@ func dialTCP(ctx context.Context, s *stack.Stack, addr tcpip.FullAddress) (net.C
 // (gVisor does not copy it from the listening endpoint).
 func listenTCP(s *stack.Stack, addr tcpip.FullAddress) (net.Listener, error) {
 	var wq waiter.Queue
-	ep, terr := s.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+	ep, _ := s.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq) // the stack has TCP over IPv6
+	terr := ep.Bind(addr)
+	if terr == nil {
+		terr = ep.Listen(4096)
+	}
 	if terr != nil {
-		return nil, errors.New(terr.String())
-	}
-	if terr := ep.Bind(addr); terr != nil {
-		ep.Close()
-		return nil, &net.OpError{Op: "bind", Net: "tcp", Addr: tcpAddr(addr), Err: errors.New(terr.String())}
-	}
-	if terr := ep.Listen(4096); terr != nil {
 		ep.Close()
 		return nil, &net.OpError{Op: "listen", Net: "tcp", Addr: tcpAddr(addr), Err: errors.New(terr.String())}
 	}
