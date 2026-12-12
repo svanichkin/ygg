@@ -30,4 +30,4 @@ require (
 
 replace github.com/Arceliar/ironwood => github.com/svanichkin/ironwood v0.0.0-20261211200108-1a907d44bc41
 
-replace golang.org/x/crypto => github.com/svanichkin/crypto v0.61.1-0.20261211210010-9c069db01a5f
+replace golang.org/x/crypto => github.com/svanichkin/crypto v0.61.1-0.20261212062024-fed9ff9ea718

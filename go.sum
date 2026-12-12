@@ -21,8 +21,8 @@ github.com/quic-go/quic-go v0.66.0 h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgm
 github.com/quic-go/quic-go v0.66.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/svanichkin/crypto v0.61.1-0.20261211210010-9c069db01a5f h1:DPkyLjV+HwbwZZoEhN+pBiYW/QCySz0tRl0whcnykWM=
-github.com/svanichkin/crypto v0.61.1-0.20261211210010-9c069db01a5f/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=
+github.com/svanichkin/crypto v0.61.1-0.20261212062024-fed9ff9ea718 h1:b1BGXgrMUJZQWEiSERuk2iSAoHJYHz2H6APrEAZuSl4=
+github.com/svanichkin/crypto v0.61.1-0.20261212062024-fed9ff9ea718/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=
 github.com/svanichkin/ironwood v0.0.0-20261211200108-1a907d44bc41 h1:wRi5UQEBOe+FauEaEkcKwBcgrH5/zNW6yny1siLOVnE=
 github.com/svanichkin/ironwood v0.0.0-20261211200108-1a907d44bc41/go.mod h1:+4Nkaq0kqo0xK/XGawV7wVyj2D2LZeLJOzozZp7yhdM=
 github.com/twmb/murmur3 v1.1.8 h1:8Yt9taO/WN3l08xErzjeschgZU2QSrwm1kclYq+0aRg=
